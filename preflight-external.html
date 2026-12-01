@@ -498,6 +498,7 @@ footer .disclaimer { color: rgba(255,255,255,.7); max-width: 560px; }
       <legend class="lbl">Include</legend>
       <label><input type="checkbox" name="guides" checked> Finished edge, bleed and safe-zone guides</label>
       <label><input type="checkbox" name="issues" checked> Highlight issues on the artwork</label>
+      <label><input type="checkbox" name="detail" checked> 1:1 detail of the most detailed area (actual size on A4)</label>
       <label><input type="checkbox" name="report" checked> Full preflight report pages</label>
     </fieldset>
     <p class="pf-status" id="proofStatus" role="status"></p>
@@ -1725,13 +1726,13 @@ function pfPreviewSource(it, pageIdx) {
     const P = F.pages[pageIdx]; if (!P || !P.render) return null;
     const T = P.render.transform;
     return {
-      canvas: P.render.canvas, ov: R.overlays[P.index],
+      canvas: P.render.canvas, src: P.render.canvas, P, T, ov: R.overlays[P.index],
       toPx: r => { const a = applyM(T, r[0], r[1]), b = applyM(T, r[2], r[3]); return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]; }
     };
   }
   if (!F.preview) return null;
   const f = F.preview.width / F.w;
-  return { canvas: F.preview, ov: R.overlays[0], toPx: r => r.map(v => v * f) };
+  return { canvas: F.preview, src: F.preview, ov: R.overlays[0], toPx: r => r.map(v => v * f) };
 }
 
 // Finished size (mm) shown on the dimension lines.
@@ -1772,12 +1773,21 @@ async function pfDrawPreview(ctx, page, it, pageIdx, box, fin) {
   pfLines(page, pfWrap(F.reg, disc, 6.8, box.w - 24, 2), { x: box.x + 12, y: box.y + 13, size: 6.8, font: F.reg, lh: 8.5, color: PF.muted });
 
   const src = pfPreviewSource(it, pageIdx);
-  const area = { x: box.x + 20, y: box.y + 46, w: box.w - 20 - 38, h: box.h - 46 - 56 };
+  let area = { x: box.x + 20, y: box.y + 46, w: box.w - 20 - 38, h: box.h - 46 - 56 };
   if (!src) {
     pfText(page, 'No preview available for this file — the preflight checks still apply.', { x: area.x + area.w / 2, y: area.y + area.h / 2, size: 9, font: F.reg, color: PF.muted, align: 'center' });
     return;
   }
   const cv = src.canvas;
+  // 1:1 detail: a strip beside or below the preview, whichever leaves the preview larger
+  let det = null;
+  if (opt.detail) { try { det = pfDetailPlan(ctx, it, src); } catch (e) { console.warn('Proof: no 1:1 detail', e); } }
+  if (det) {
+    const S = PF_DET.mm * 72 / 25.4, fit = a => Math.min(a.w / cv.width, a.h / cv.height);
+    const side = { ...area, w: area.w - S - 10 }, below = { ...area, y: area.y + S + 18, h: area.h - S - 18 };
+    if (fit(side) >= fit(below)) { area = side; det.box = { x: box.x + box.w - 14 - S, y: area.y + area.h - 12 - S, S, side: true }; }
+    else { area = below; det.box = { x: area.x, y: box.y + 46, S, side: false }; }
+  }
   const s = Math.min(area.w / cv.width, area.h / cv.height);
   const iw = cv.width * s, ih = cv.height * s;
   const ix = area.x + (area.w - iw) / 2, iy = area.y + (area.h - ih) / 2;
@@ -1787,7 +1797,8 @@ async function pfDrawPreview(ctx, page, it, pageIdx, box, fin) {
   // canvas px rect -> PDF rect {x, y, w, h}
   const toPt = r => { const q = src.toPx(r); return { x: ix + q[0] * s, y: iy + ih - q[3] * s, w: (q[2] - q[0]) * s, h: (q[3] - q[1]) * s }; };
   const ov = src.ov;
-  if (!ov) return;
+  const finish = () => det ? pfDrawDetail(ctx, page, it, src, det, { ix, iy, iw, ih, s }, box) : null;
+  if (!ov) return finish();
   const t = toPt(ov.trim);
   if (opt.guides) {
     // veil the area outside the finished edge
@@ -1831,6 +1842,142 @@ async function pfDrawPreview(ctx, page, it, pageIdx, box, fin) {
     page.drawRectangle({ x: xD - 5, y: t.y + t.h / 2 - hw / 2 - 4, width: 10, height: hw + 8, color: pfC(PF.blush) });
     page.drawText(hl, { x: xD + 2.6, y: t.y + t.h / 2 - hw / 2, size, font: f, color: dimC, rotate: PDFLib.degrees(90) });
   }
+  await finish();
+}
+
+/* ---------- 1:1 detail inset ----------
+   The most detailed part of the artwork at its finished (printed) size: on this A4 proof,
+   1 mm of the print = 1 mm on paper when the proof is printed at 100%. Uses the same
+   "most detailed area" search as the on-screen 1:1 view and the full-resolution source
+   (pdf.js re-render / original image pixels), so pixelation shows as it will print. */
+const PF_DET = { mm: 40, ppi: 600, bar: 20 };   // inset size (mm), render resolution, scale bar (mm)
+
+// finished mm per preview px, the window (preview px) and where to centre it — or null if unknown
+function pfDetailPlan(ctx, it, src) {
+  const F = it.facts, R = it.result, sc = ctx.params.scale, cv = src.canvas;
+  let mmPerPrev;
+  if (F.kind === 'pdf') {
+    if (!src.P || !src.T) return null;
+    mmPerPrev = PT_MM * (src.P.uu || 1) * sc / (Math.hypot(src.T[0], src.T[1]) || 1);
+  } else {
+    if (!(R && R.ppi > 0)) return null;
+    mmPerPrev = (F.w / cv.width) * 25.4 / R.ppi;
+  }
+  if (!(mmPerPrev > 0) || !isFinite(mmPerPrev)) return null;
+  const win = PF_DET.mm / mmPerPrev, h = win / 2;
+  const c0 = findDetail(cv, detailRegion(src), [win, win]);
+  const c = [cv.width > win ? Math.min(cv.width - h, Math.max(h, c0[0])) : cv.width / 2,
+             cv.height > win ? Math.min(cv.height - h, Math.max(h, c0[1])) : cv.height / 2];
+  // effective resolution of the image under the centre of the detail
+  let ppi = null;
+  if (F.kind === 'pdf') {
+    const pt = applyM(invM(src.T), c[0], c[1]);
+    const hit = (src.P.images || []).filter(im => pt[0] >= im.bbox[0] && pt[0] <= im.bbox[2] && pt[1] >= im.bbox[1] && pt[1] <= im.bbox[3]).pop();
+    if (hit) ppi = Math.min(hit.ppiX, hit.ppiY) / ((src.P.uu || 1) * sc);
+  } else ppi = R.ppi;
+  return { win, c, ppi };
+}
+
+// render the detail from the full-resolution source; returns a JPEG data URL
+async function pfRenderDetail(ctx, it, src, det) {
+  const cv = document.createElement('canvas'), g = cv.getContext('2d');
+  if (it.facts.kind === 'pdf') {
+    const n = Math.round(PF_DET.mm / 25.4 * PF_DET.ppi);
+    cv.width = cv.height = n;
+    let pdf = ctx.detailDocs.get(it.file);
+    if (!pdf) {
+      pdf = await pdfjsLib.getDocument({ data: new Uint8Array(await it.file.arrayBuffer()), isEvalSupported: false, stopAtErrors: false }).promise;
+      ctx.detailDocs.set(it.file, pdf);
+    }
+    const pg = await pdf.getPage(src.P.index + 1);
+    const f = n / det.win, sPrev = Math.hypot(src.T[0], src.T[1]) || 1;   // output px per preview px
+    g.fillStyle = '#fff'; g.fillRect(0, 0, n, n);
+    await pg.render({ canvasContext: g, viewport: pg.getViewport({ scale: f * sPrev }), transform: [1, 0, 0, 1, n / 2 - det.c[0] * f, n / 2 - det.c[1] * f], intent: 'print' }).promise;
+    try { pg.cleanup(); } catch (e) {}
+  } else {
+    const bmp = await createImageBitmap(it.file);
+    try {
+      // whole output px per image px when enlarging, so every image pixel is the same size
+      const ppi = it.result.ppi, k0 = PF_DET.ppi / ppi, k = k0 >= 1 ? Math.round(k0) : k0;
+      const n = Math.max(16, Math.min(4000, Math.round(PF_DET.mm / 25.4 * ppi * k)));
+      cv.width = cv.height = n;
+      const kPrev = src.canvas.width / bmp.width;   // preview px per image px
+      const ox = Math.round(n / 2 - det.c[0] / kPrev * k), oy = Math.round(n / 2 - det.c[1] / kPrev * k);
+      g.fillStyle = '#d9d9d9'; g.fillRect(0, 0, n, n);
+      g.fillStyle = '#fff'; g.fillRect(ox, oy, bmp.width * k, bmp.height * k);
+      // enlarging: hard pixel edges, as printed; reducing: smooth, to avoid false moiré
+      g.imageSmoothingEnabled = k < 1; g.imageSmoothingQuality = 'high';
+      const x0 = Math.max(0, Math.floor(-ox / k)), y0 = Math.max(0, Math.floor(-oy / k));
+      const x1 = Math.min(bmp.width, Math.ceil((n - ox) / k)), y1 = Math.min(bmp.height, Math.ceil((n - oy) / k));
+      if (x1 > x0 && y1 > y0) g.drawImage(bmp, x0, y0, x1 - x0, y1 - y0, ox + x0 * k, oy + y0 * k, (x1 - x0) * k, (y1 - y0) * k);
+    } finally { if (bmp.close) bmp.close(); }
+  }
+  return cv.toDataURL('image/jpeg', 0.92);
+}
+
+// marker on the preview + the inset itself with its caption and a scale bar
+async function pfDrawDetail(ctx, page, it, src, det, im, box) {
+  const F = ctx.F, b = det.box, S = b.S, white = pfC(PF.white), mag = pfC(PF.magenta), blk = pfC(PF.black);
+  // where the detail comes from
+  const hw = det.win / 2, cx = im.ix + det.c[0] * im.s, cy = im.iy + im.ih - det.c[1] * im.s;
+  const mx0 = Math.max(im.ix, cx - hw * im.s), mx1 = Math.min(im.ix + im.iw, cx + hw * im.s);
+  const my0 = Math.max(im.iy, cy - hw * im.s), my1 = Math.min(im.iy + im.ih, cy + hw * im.s);
+  page.drawRectangle({ x: mx0, y: my0, width: mx1 - mx0, height: my1 - my0, borderColor: white, borderWidth: 2.4 });
+  page.drawRectangle({ x: mx0, y: my0, width: mx1 - mx0, height: my1 - my0, borderColor: mag, borderWidth: 1.1 });
+  const tiny = mx1 - mx0 < 10 || my1 - my0 < 10, rr = 8;
+  if (tiny) {
+    page.drawCircle({ x: cx, y: cy, size: rr, borderColor: white, borderWidth: 2.4 });
+    page.drawCircle({ x: cx, y: cy, size: rr, borderColor: mag, borderWidth: 1.1 });
+  }
+  const ex0 = tiny ? Math.min(mx0, cx - rr) : mx0, ex1 = tiny ? Math.max(mx1, cx + rr) : mx1;
+  const ey0 = tiny ? Math.min(my0, cy - rr) : my0, ey1 = tiny ? Math.max(my1, cy + rr) : my1;
+  const tw = 17, th = 9;
+  let tx = ex1 + 2, ty = ey1 + 2;
+  if (tx + tw > im.ix + im.iw + 6) tx = ex0 - 2 - tw;
+  if (ty + th > im.iy + im.ih + 6) ty = ey0 - 2 - th;
+  pfPill(page, tx, ty, tw, th, PF.magenta);
+  pfText(page, '1:1', { x: tx + tw / 2, y: ty + 2.6, size: 6.2, font: F.bold, color: PF.white, align: 'center' });
+
+  // the inset
+  ctx.progress && ctx.progress(`Rendering the 1:1 detail for ${it.file.name}…`);
+  let jpg = null;
+  try { jpg = await ctx.doc.embedJpg(await pfRenderDetail(ctx, it, src, det)); }
+  catch (e) { console.warn('Proof: 1:1 detail could not be rendered', e); }
+  pfTracked(page, '1:1 detail', { x: b.x, y: b.y + S + 4, size: 7, font: F.bold });
+  if (jpg) page.drawImage(jpg, { x: b.x, y: b.y, width: S, height: S });
+  else {
+    page.drawRectangle({ x: b.x, y: b.y, width: S, height: S, color: white });
+    pfLines(page, pfWrap(F.reg, 'The 1:1 detail couldn’t be rendered for this file.', 7, S - 12, 3), { x: b.x + 6, y: b.y + S / 2 + 4, size: 7, font: F.reg, lh: 8.5, color: PF.muted });
+  }
+  page.drawRectangle({ x: b.x, y: b.y, width: S, height: S, borderColor: mag, borderWidth: 0.9 });
+
+  // caption: beside the inset (strip below the preview) or under it (strip at the side)
+  let x, y, w;
+  if (b.side) { x = b.x; y = b.y - 13; w = S; }
+  else { x = b.x + S + 12; y = b.y + S - 7; w = box.x + box.w - 14 - x; }
+  const floor = box.y + 42;
+  y = pfLines(page, pfWrap(F.bold, `Actual size: ${PF_DET.mm} × ${PF_DET.mm} mm of the finished print`, 7.8, w, 2), { x, y, size: 7.8, font: F.bold, lh: 9.6, color: PF.black });
+  // scale bar, so the customer can check the proof printed at 100%
+  const bar = PF_DET.bar * 72 / 25.4, by = y - 1;
+  page.drawLine({ start: { x, y: by }, end: { x: x + bar, y: by }, thickness: 1, color: blk });
+  [[0, 3], [0.5, 2], [1, 3]].forEach(([f, t]) => page.drawLine({ start: { x: x + bar * f, y: by - t }, end: { x: x + bar * f, y: by + t }, thickness: 0.7, color: blk }));
+  pfText(page, `${PF_DET.bar} mm`, { x: x + bar + 5, y: by - 2.4, size: 7, font: F.bold, color: PF.black });
+  y = by - 14;
+  const p = ctx.params;
+  let res;
+  if (det.ppi > 0) {
+    const st = det.ppi < p.min ? 'fail' : det.ppi < p.target ? 'warn' : 'pass';
+    pfChip(ctx, page, st, x, y - 2.5);
+    pfText(page, `${r0(det.ppi)} ppi`, { x: x + 56, y: y + 0.8, size: 8, font: F.bold, color: PF.black });
+    y -= 13;
+    res = `${it.facts.kind === 'pdf' ? 'Image here' : 'Image'} at full size: each pixel prints about ${r1(25.4 / det.ppi)} mm wide (target ${r0(p.target)}, minimum ${r0(p.min)} ppi).`;
+  } else res = 'No placed image here: text and vector shapes print at the printer’s full resolution.';
+  const note = 'The most detailed area of the artwork, marked 1:1 on the preview. Print this page on A4 at 100% (‘Actual size’, not ‘Fit to page’) and the bar measures ' + PF_DET.bar + ' mm. Large-format prints are usually seen from further away than this.';
+  const lh = 8.3, room = Math.max(1, Math.floor((y - floor) / lh));
+  const resL = pfWrap(F.reg, res, 6.8, w, Math.min(4, room));
+  y = pfLines(page, resL, { x, y, size: 6.8, font: F.reg, lh, color: PF.text }) - 3;
+  const left = Math.floor((y - floor) / lh);
+  if (left > 0) pfLines(page, pfWrap(F.reg, note, 6.8, w, left), { x, y, size: 6.8, font: F.reg, lh, color: PF.muted });
 }
 
 /* ---------- right-hand column ---------- */
@@ -2082,7 +2229,7 @@ async function createProofPdf(list, opt, progress) {
   const ctx = {
     doc, F, img, pages: [], params: normParams(), dateStr,
     opt: { ...opt, version: ver },
-    eyebrow: 'Digital proof',
+    eyebrow: 'Digital proof', progress, detailDocs: new Map(),
     refLine: [opt.ref ? 'Ref ' + opt.ref : null, `Proof v${ver}`, dateStr].filter(Boolean).join(' · ')
   };
   const pageIdxs = it => {
@@ -2094,13 +2241,17 @@ async function createProofPdf(list, opt, progress) {
   ctx.proofPages = list.reduce((n, it) => n + pageIdxs(it).length, 0);
   ctx.proofFiles = list.length;
   ctx.hasComments = !!opt.notes || list.some(it => it.result.rows.some(r => r.status === 'fail' || r.status === 'warn'));
-  for (const it of list) {
-    const idxs = pageIdxs(it);
-    for (const i of idxs) {
-      progress && progress(`Laying out ${it.file.name}${idxs.length > 1 ? ' · page ' + (i + 1) : ''}…`);
-      await pfProofPage(ctx, it, i);
+  try {
+    for (const it of list) {
+      const idxs = pageIdxs(it);
+      for (const i of idxs) {
+        progress && progress(`Laying out ${it.file.name}${idxs.length > 1 ? ' · page ' + (i + 1) : ''}…`);
+        await pfProofPage(ctx, it, i);
+      }
+      if (opt.report) pfReport(ctx, it);
     }
-    if (opt.report) pfReport(ctx, it);
+  } finally {
+    ctx.detailDocs.forEach(d => { try { d.destroy(); } catch (e) {} });
   }
   pfFooters(ctx);
   const names = list.map(it => it.file.name).join(', ');
@@ -2518,8 +2669,7 @@ const Z = { gen: 0, rgen: 0 };
 const zf = () => cssPxPerMm() * dprNow() * Z.info.mmPerPrev;     // device px per preview px
 
 /* where to look first: inside the lowest-resolution image (PDF) or the finished area */
-function zoomStart() {
-  const { src, ov, toPx, P } = Z.pv;
+function detailRegion({ src, ov, toPx, P }) {
   let region = ov ? toPx(ov.trim) : [0, 0, src.width, src.height];
   if (P && P.images.length && ov) {
     const t = ov.trim, tA = Math.max(1, (t[2] - t[0]) * (t[3] - t[1])), sc = normParams().scale;
@@ -2528,8 +2678,11 @@ function zoomStart() {
       .sort((a, b) => a.out - b.out);
     if (big.length) region = toPx(big[0].r);
   }
+  return region;
+}
+function zoomStart() {
   const f = zf();
-  return findDetail(src, region, [Z.devW / f, Z.devH / f]);
+  return findDetail(Z.pv.src, detailRegion(Z.pv), [Z.devW / f, Z.devH / f]);
 }
 
 function clampC(c) {
@@ -2783,7 +2936,7 @@ async function makeProof(e) {
   const f = $('#proofForm');
   const opt = {
     customer: f.customer.value.trim(), ref: f.ref.value.trim(), version: f.version.value, by: f.by.value.trim(), notes: f.notes.value.trim(),
-    guides: f.guides.checked, issues: f.issues.checked, report: f.report.checked
+    guides: f.guides.checked, issues: f.issues.checked, detail: f.detail.checked, report: f.report.checked
   };
   try { localStorage.setItem(PROOF_STORE, JSON.stringify({ by: opt.by })); } catch (er) {}
   proofBusy = true; $('#proofGo').disabled = true; $('#proofCancel').disabled = true;
